@@ -1,0 +1,6 @@
+{
+  "name": "SemakSilang — Audit Master Sheet & Drive",
+  "description": "Aplikasi semak silang automatik antara senarai induk Google Sheets dengan fail dan data dalam folder serta sub-folder Google Drive.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
