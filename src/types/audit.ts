@@ -1,9 +1,4 @@
-export const COL_LETTERS = [
-  'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
-  'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
-] as const;
-
-export const MAX_COLS = 16; // Columns A through P
+export type SecondSourceType = 'gsheet' | 'drive_xlsx';
 
 export interface DriveFileSummary {
   id: string;
@@ -15,14 +10,15 @@ export interface DriveFileSummary {
   parents?: string[];
 }
 
-export interface XlsxRowData {
-  fileId: string;
-  fileName: string;
-  folderPath: string;
+export interface ComparisonRowData {
+  sourceId: string;
+  sourceName: string; // File name or Spreadsheet title
+  sourceLocation: string; // Folder path or Sheet tab name
   webViewLink?: string;
-  xlsxSheetName: string;
-  rowNumber: number; // 1-based row inside the xlsx sheet
-  cols: string[]; // Length 16 (A..P)
+  sheetTabName: string;
+  rowNumber: number; // 1-based row inside source sheet/xlsx
+  /** Full row cells (all columns present in the source) */
+  allCols: string[];
 }
 
 export interface ScannedXlsxFile {
@@ -35,7 +31,7 @@ export interface ScannedXlsxFile {
   modifiedTime?: string;
   sizeBytes?: number;
   sheetNames: string[];
-  rows: XlsxRowData[];
+  rows: ComparisonRowData[];
   parseError?: string;
 }
 
@@ -64,50 +60,69 @@ export interface MasterSheetData {
   url: string;
   tabs: SheetTabInfo[];
   selectedTab: string;
-  /** Rows sliced/padded to columns A..P (16 columns) */
+  /** All rows & columns returned from the selected tab */
   rawRows: string[][];
+  maxColCount: number;
 }
 
 export interface CrossCheckConfig {
-  headerRowIndex: number; // 0-based (0 = Baris 1)
-  /** 0..15 for Col A..P, or -1 for full row A..P exact match */
-  keyColumnIndex: number;
+  secondSourceType: SecondSourceType;
+  headerRowIndex: number; // 0-based for Sheet 1 (0 = Baris 1)
+  secondHeaderRowIndex: number; // 0-based for Sheet 2 / XLSX
+  /** Inclusive 0-based column range on Sheet 1 (e.g. 0='A', 15='P') */
+  startColIndex: number;
+  endColIndex: number;
+  /** 0-based starting column index on Source 2 (defaults to same as startColIndex) */
+  secondStartColIndex: number;
+  /** Offset 0..(colCount-1) within selected range, or -1 for full selected range match */
+  keyOffsetInRange: number;
   ignoreCaseAndWhitespace: boolean;
-  xlsxHasHeaderRow: boolean;
+  secondSourceHasHeaderRow: boolean;
   /** Treat "BANDAR KEPALA BATAS SEKSYEN 2" and "SEKSYEN 2" as matching (word-boundary contains) */
   allowPartialMatch: boolean;
+  /** Ignore leading zeros on numbers (0003575 ≈ 3575) and allow matching last 4 digits on key column */
+  matchLast4Digits: boolean;
 }
 
 export type AuditRowStatus = 'MATCHED' | 'DIFF' | 'MISSING';
 
 export interface ColumnDiff {
-  colIndex: number;
-  colLetter: string;
+  offsetIndex: number; // 0-based offset inside selected range
+  col1Letter: string;
+  col2Letter: string;
   headerName: string;
-  sheetValue: string;
-  xlsxValue: string;
+  sheet1Value: string;
+  source2Value: string;
 }
 
-export interface XlsxRowMatch {
-  xlsxRow: XlsxRowData;
+export interface Source2RowMatch {
+  source2Row: ComparisonRowData;
+  /** Sliced values aligned with Sheet 1 range [startColIndex..endColIndex] */
+  slicedCols: string[];
   diffs: ColumnDiff[];
-  partialMatchedCols: number[]; // indices 0..15 matched via partial containment
+  partialMatchedOffsets: number[];
   isExactAllCols: boolean;
 }
 
 export interface MasterAuditRow {
-  rowNumber: number; // 1-based sheet row number
+  rowNumber: number; // 1-based Sheet 1 row number
   keyValue: string;
-  cols: string[]; // Length 16 (A..P)
+  /** Sliced values for Sheet 1 selected range [startColIndex..endColIndex] */
+  slicedCols: string[];
   status: AuditRowStatus;
-  matches: XlsxRowMatch[];
-  bestMatch?: XlsxRowMatch;
+  matches: Source2RowMatch[];
+  bestMatch?: Source2RowMatch;
 }
 
-export interface XlsxFileStat {
-  fileId: string;
-  fileName: string;
-  folderPath: string;
+export interface ExtraSource2Row {
+  row: ComparisonRowData;
+  slicedCols: string[];
+}
+
+export interface SourceBreakdownStat {
+  sourceId: string;
+  sourceName: string;
+  sourceLocation: string;
   webViewLink?: string;
   sheetNames: string[];
   totalDataRows: number;
@@ -118,13 +133,17 @@ export interface XlsxFileStat {
 }
 
 export interface AuditSummary {
+  secondSourceType: SecondSourceType;
+  range1Label: string; // e.g. "A–P"
+  range2Label: string; // e.g. "A–P"
+  colCount: number;
   totalMasterRows: number;
-  matchedCount: number; // 100% same across A..P
-  diffCount: number; // Key matched, but 1+ cols A..P differ
-  missingCount: number; // In Google Sheet, missing in XLSX
-  extraInXlsxCount: number; // In XLSX, missing in Google Sheet
-  totalXlsxFiles: number;
-  totalXlsxRows: number;
+  matchedCount: number;
+  diffCount: number;
+  missingCount: number;
+  extraInSource2Count: number;
+  totalSource2Files: number;
+  totalSource2Rows: number;
   totalFoldersScanned: number;
   matchRatePercent: number;
   executedAt: string;
@@ -132,9 +151,11 @@ export interface AuditSummary {
 
 export interface CrossCheckResult {
   summary: AuditSummary;
-  headers: string[]; // Length 16 (A..P)
+  col1Letters: string[];
+  col2Letters: string[];
+  headers: string[];
   keyHeader: string;
   masterRows: MasterAuditRow[];
-  extraXlsxRows: XlsxRowData[];
-  fileStats: XlsxFileStat[];
+  extraSource2Rows: ExtraSource2Row[];
+  sourceStats: SourceBreakdownStat[];
 }

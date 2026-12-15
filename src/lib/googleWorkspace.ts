@@ -1,13 +1,14 @@
 import * as XLSX from 'xlsx';
 import {
+  ComparisonRowData,
   DriveFileSummary,
   DriveScanResult,
-  MAX_COLS,
   MasterSheetData,
   ScannedXlsxFile,
   SheetTabInfo,
-  XlsxRowData,
 } from '../types/audit';
+
+const MAX_SUPPORTED_COLS = 104; // Up to column CZ
 
 export class GoogleAuthExpiredError extends Error {
   constructor(
@@ -16,6 +17,17 @@ export class GoogleAuthExpiredError extends Error {
     super(message);
     this.name = 'GoogleAuthExpiredError';
   }
+}
+
+export function indexToColLetter(index: number): string {
+  let n = index + 1;
+  let result = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    result = String.fromCharCode(65 + rem) + result;
+    n = Math.floor((n - 1) / 26);
+  }
+  return result || 'A';
 }
 
 async function fetchGoogleJson<T>(
@@ -93,9 +105,10 @@ function escapeDriveQueryString(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
-export function padRowToAP(row: unknown[]): string[] {
+function normalizeRowCells(row: unknown[], maxCols: number): string[] {
+  const limit = Math.min(row.length, maxCols);
   const cols: string[] = [];
-  for (let i = 0; i < MAX_COLS; i++) {
+  for (let i = 0; i < limit; i++) {
     const raw = row[i];
     cols.push(raw === undefined || raw === null ? '' : String(raw).trim());
   }
@@ -257,13 +270,13 @@ export async function getSpreadsheetMetadata(
   };
 }
 
-export async function getSheetValuesAP(
+export async function getSheetValuesFull(
   accessToken: string,
   spreadsheetId: string,
   tabTitle: string
-): Promise<string[][]> {
+): Promise<{ rawRows: string[][]; maxColCount: number }> {
   const escapedTab = tabTitle.replace(/'/g, "''");
-  const range = `'${escapedTab}'!A:P`;
+  const range = `'${escapedTab}'`;
   const params = new URLSearchParams({
     valueRenderOption: 'FORMATTED_VALUE',
     dateTimeRenderOption: 'FORMATTED_STRING',
@@ -276,7 +289,19 @@ export async function getSheetValuesAP(
     accessToken
   );
 
-  return (data.values ?? []).map((row) => padRowToAP(row));
+  const rawRows = (data.values ?? []).map((row) =>
+    normalizeRowCells(row, MAX_SUPPORTED_COLS)
+  );
+
+  let maxColCount = 16;
+  for (const row of rawRows) {
+    if (row.length > maxColCount) {
+      maxColCount = row.length;
+    }
+  }
+  maxColCount = Math.min(maxColCount, MAX_SUPPORTED_COLS);
+
+  return { rawRows, maxColCount };
 }
 
 export async function loadMasterSpreadsheet(
@@ -294,7 +319,7 @@ export async function loadMasterSpreadsheet(
       ? preferredTab
       : meta.tabs[0].title;
 
-  const rawRows = await getSheetValuesAP(
+  const { rawRows, maxColCount } = await getSheetValuesFull(
     accessToken,
     meta.spreadsheetId,
     selectedTab
@@ -307,7 +332,28 @@ export async function loadMasterSpreadsheet(
     tabs: meta.tabs,
     selectedTab,
     rawRows,
+    maxColCount,
   };
+}
+
+export function masterSheetToComparisonRows(
+  sheet: MasterSheetData
+): ComparisonRowData[] {
+  const rows: ComparisonRowData[] = [];
+  for (let i = 0; i < sheet.rawRows.length; i++) {
+    const allCols = sheet.rawRows[i] ?? [];
+    if (!allCols.some((c) => c !== '')) continue;
+    rows.push({
+      sourceId: sheet.spreadsheetId,
+      sourceName: sheet.title,
+      sourceLocation: sheet.selectedTab,
+      webViewLink: sheet.url,
+      sheetTabName: sheet.selectedTab,
+      rowNumber: i + 1,
+      allCols,
+    });
+  }
+  return rows;
 }
 
 export interface ScanProgress {
@@ -343,6 +389,42 @@ function isExcelFile(name: string, mimeType: string): boolean {
   );
 }
 
+function yieldToMainThread(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function getPopulatedClampedRange(
+  worksheet: XLSX.WorkSheet
+): XLSX.Range | null {
+  const ref = worksheet['!ref'];
+  if (!ref) return null;
+  const decoded = XLSX.utils.decode_range(ref);
+  const maxCol = Math.min(decoded.e.c, MAX_SUPPORTED_COLS - 1);
+
+  if (decoded.e.r <= 5000) {
+    return {
+      s: { r: decoded.s.r, c: decoded.s.c },
+      e: { r: decoded.e.r, c: maxCol },
+    };
+  }
+
+  let trueMaxRow = decoded.s.r;
+  for (const key of Object.keys(worksheet)) {
+    if (key.startsWith('!')) continue;
+    const cell = worksheet[key] as XLSX.CellObject | undefined;
+    if (!cell || (cell.v === undefined && cell.w === undefined)) continue;
+    const addr = XLSX.utils.decode_cell(key);
+    if (addr.c <= maxCol && addr.r > trueMaxRow) {
+      trueMaxRow = addr.r;
+    }
+  }
+
+  return {
+    s: { r: decoded.s.r, c: decoded.s.c },
+    e: { r: trueMaxRow, c: maxCol },
+  };
+}
+
 function parseXlsxBuffer(
   buffer: ArrayBuffer,
   meta: {
@@ -351,35 +433,49 @@ function parseXlsxBuffer(
     folderPath: string;
     webViewLink?: string;
   }
-): { sheetNames: string[]; rows: XlsxRowData[] } {
-  const workbook = XLSX.read(buffer, { type: 'array' });
-  const rows: XlsxRowData[] = [];
+): { sheetNames: string[]; rows: ComparisonRowData[] } {
+  const workbook = XLSX.read(buffer, {
+    type: 'array',
+    cellStyles: false,
+    cellFormula: false,
+    cellHTML: false,
+    sheetStubs: false,
+  });
+  const rows: ComparisonRowData[] = [];
 
   for (const sheetName of workbook.SheetNames) {
     const worksheet = workbook.Sheets[sheetName];
     if (!worksheet) continue;
 
+    const clampedRange = getPopulatedClampedRange(worksheet);
+    if (!clampedRange) continue;
+
     const matrix = XLSX.utils.sheet_to_json<unknown[]>(worksheet, {
       header: 1,
       defval: '',
       raw: false,
+      range: clampedRange,
     });
 
-    matrix.forEach((rawRow, idx) => {
-      const cols = padRowToAP(Array.isArray(rawRow) ? rawRow : []);
-      const hasAnyContent = cols.some((c) => c !== '');
-      if (!hasAnyContent) return;
+    const startRowOffset = clampedRange.s.r;
+    for (let idx = 0; idx < matrix.length; idx++) {
+      const rawRow = matrix[idx];
+      const allCols = normalizeRowCells(
+        Array.isArray(rawRow) ? rawRow : [],
+        MAX_SUPPORTED_COLS
+      );
+      if (!allCols.some((c) => c !== '')) continue;
 
       rows.push({
-        fileId: meta.fileId,
-        fileName: meta.fileName,
-        folderPath: meta.folderPath,
+        sourceId: meta.fileId,
+        sourceName: meta.fileName,
+        sourceLocation: meta.folderPath,
         webViewLink: meta.webViewLink,
-        xlsxSheetName: sheetName,
-        rowNumber: idx + 1,
-        cols,
+        sheetTabName: sheetName,
+        rowNumber: startRowOffset + idx + 1,
+        allCols,
       });
-    });
+    }
   }
 
   return {
@@ -517,7 +613,6 @@ export async function scanDriveXlsxRecursive(
     } while (pageToken);
   }
 
-  // Download and parse each discovered .xlsx file
   const xlsxFiles: ScannedXlsxFile[] = [];
   let totalRowsRead = 0;
 
@@ -535,6 +630,8 @@ export async function scanDriveXlsxRecursive(
       currentPath: `${file.folderPath} / ${file.name}`,
     });
 
+    await yieldToMainThread();
+
     try {
       const buffer = await fetchGoogleArrayBuffer(
         `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
@@ -543,6 +640,8 @@ export async function scanDriveXlsxRecursive(
         accessToken,
         signal
       );
+
+      await yieldToMainThread();
 
       const parsed = parseXlsxBuffer(buffer, {
         fileId: file.id,

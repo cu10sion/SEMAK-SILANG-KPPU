@@ -1,16 +1,19 @@
 import {
-  COL_LETTERS,
   ColumnDiff,
+  ComparisonRowData,
   CrossCheckConfig,
   CrossCheckResult,
   DriveScanResult,
-  MAX_COLS,
+  ExtraSource2Row,
   MasterAuditRow,
   MasterSheetData,
-  XlsxFileStat,
-  XlsxRowData,
-  XlsxRowMatch,
+  Source2RowMatch,
+  SourceBreakdownStat,
 } from '../types/audit';
+import {
+  indexToColLetter,
+  masterSheetToComparisonRows,
+} from './googleWorkspace';
 
 export function normalizeCell(
   value: string,
@@ -22,53 +25,128 @@ export function normalizeCell(
   return ignoreCaseAndWhitespace ? cleaned.toLowerCase() : cleaned;
 }
 
-export function getSheetHeadersAP(
+export function getSheetHeadersRange(
   rawRows: string[][],
-  headerRowIndex: number
+  headerRowIndex: number,
+  startColIndex: number,
+  endColIndex: number
 ): string[] {
   const headerRow = rawRows[headerRowIndex] ?? [];
   const headers: string[] = [];
-  for (let i = 0; i < MAX_COLS; i++) {
-    const val = String(headerRow[i] ?? '').trim();
-    headers.push(val || `Kolum ${COL_LETTERS[i]}`);
+  for (let c = startColIndex; c <= endColIndex; c++) {
+    const val = String(headerRow[c] ?? '').trim();
+    headers.push(val || `Kolum ${indexToColLetter(c)}`);
   }
   return headers;
 }
 
-function getRowSignatureAP(
-  cols: string[],
-  ignoreCaseAndWhitespace: boolean
-): string {
-  const parts: string[] = [];
-  for (let i = 0; i < MAX_COLS; i++) {
-    parts.push(normalizeCell(cols[i] ?? '', ignoreCaseAndWhitespace));
+export function getAllSheetHeaders(
+  rawRows: string[][],
+  headerRowIndex: number,
+  maxColCount: number
+): string[] {
+  const headerRow = rawRows[headerRowIndex] ?? [];
+  const headers: string[] = [];
+  for (let c = 0; c < maxColCount; c++) {
+    const val = String(headerRow[c] ?? '').trim();
+    headers.push(val || `Kolum ${indexToColLetter(c)}`);
   }
-  return parts.join('\u0001');
+  return headers;
 }
 
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function sliceCols(
+  allCols: string[],
+  startCol: number,
+  colCount: number
+): string[] {
+  const sliced: string[] = [];
+  for (let offset = 0; offset < colCount; offset++) {
+    sliced.push(String(allCols[startCol + offset] ?? '').trim());
+  }
+  return sliced;
+}
+
+function isBoundaryChar(ch: string | undefined): boolean {
+  if (!ch) return true;
+  return (
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === ',' ||
+    ch === ';' ||
+    ch === '/' ||
+    ch === '(' ||
+    ch === ')' ||
+    ch === '-'
+  );
 }
 
 function hasWordBoundaryMatch(longer: string, shorter: string): boolean {
-  if (!shorter || !longer) return false;
-  const pattern = new RegExp(
-    `(?:^|[\\s,;/()\\-])${escapeRegExp(shorter)}(?:[\\s,;/()\\-]|$)`,
-    'u'
-  );
-  return pattern.test(longer);
+  if (!shorter || !longer || shorter.length > longer.length) return false;
+  let idx = longer.indexOf(shorter);
+  while (idx !== -1) {
+    const before = idx === 0 ? undefined : longer[idx - 1];
+    const after =
+      idx + shorter.length >= longer.length
+        ? undefined
+        : longer[idx + shorter.length];
+    if (isBoundaryChar(before) && isBoundaryChar(after)) {
+      return true;
+    }
+    idx = longer.indexOf(shorter, idx + 1);
+  }
+  return false;
 }
 
-export function compareCellValues(
-  sheetVal: string,
-  xlsxVal: string,
-  ignoreCaseAndWhitespace: boolean,
-  allowPartialMatch: boolean
-): 'exact' | 'partial' | 'diff' {
-  const na = normalizeCell(sheetVal, ignoreCaseAndWhitespace);
-  const nb = normalizeCell(xlsxVal, ignoreCaseAndWhitespace);
+function tokenizeNormalized(norm: string): string[] {
+  if (!norm) return [];
+  return norm.split(/[\s,;/()\-]+/).filter(Boolean);
+}
 
+function getLongestToken(tokens: string[]): string {
+  let best = '';
+  for (const t of tokens) {
+    if (t.length > best.length) best = t;
+  }
+  return best;
+}
+
+function stripNumericLeadingZeros(val: string): string {
+  if (/^\d+$/.test(val)) {
+    return val.replace(/^0+(?=\d)/, '');
+  }
+  return val;
+}
+
+function getTrailing4Digits(val: string): string | null {
+  if (/^\d{4,}$/.test(val)) {
+    return val.slice(-4);
+  }
+  return null;
+}
+
+function compareNormalizedValues(
+  na: string,
+  nb: string,
+  allowPartialMatch: boolean,
+  matchLast4Digits: boolean,
+  allowLast4Suffix = false
+): 'exact' | 'partial' | 'diff' {
   if (na === nb) return 'exact';
+
+  if (matchLast4Digits && na !== '' && nb !== '') {
+    const za = stripNumericLeadingZeros(na);
+    const zb = stripNumericLeadingZeros(nb);
+    if (za === zb) {
+      return 'partial';
+    }
+    if (allowLast4Suffix) {
+      const l4a = getTrailing4Digits(na);
+      const l4b = getTrailing4Digits(nb);
+      if (l4a && l4b && l4a === l4b) {
+        return 'partial';
+      }
+    }
+  }
 
   if (allowPartialMatch && na !== '' && nb !== '') {
     const shorter = na.length <= nb.length ? na : nb;
@@ -81,238 +159,447 @@ export function compareCellValues(
   return 'diff';
 }
 
-function computeColumnDiffs(
-  sheetCols: string[],
-  xlsxCols: string[],
+function computeColumnDiffsFromNorm(
+  sheet1Raw: string[],
+  sheet1Norm: string[],
+  source2Raw: string[],
+  source2Norm: string[],
   headers: string[],
-  ignoreCaseAndWhitespace: boolean,
-  allowPartialMatch: boolean
-): { diffs: ColumnDiff[]; partialMatchedCols: number[] } {
+  col1Letters: string[],
+  col2Letters: string[],
+  allowPartialMatch: boolean,
+  matchLast4Digits: boolean,
+  keyOffsetInRange: number
+): { diffs: ColumnDiff[]; partialMatchedOffsets: number[] } {
   const diffs: ColumnDiff[] = [];
-  const partialMatchedCols: number[] = [];
+  const partialMatchedOffsets: number[] = [];
 
-  for (let i = 0; i < MAX_COLS; i++) {
-    const sVal = String(sheetCols[i] ?? '').trim();
-    const xVal = String(xlsxCols[i] ?? '').trim();
-    const res = compareCellValues(
-      sVal,
-      xVal,
-      ignoreCaseAndWhitespace,
-      allowPartialMatch
+  for (let i = 0; i < headers.length; i++) {
+    const res = compareNormalizedValues(
+      sheet1Norm[i],
+      source2Norm[i],
+      allowPartialMatch,
+      matchLast4Digits,
+      matchLast4Digits && i === keyOffsetInRange
     );
 
     if (res === 'partial') {
-      partialMatchedCols.push(i);
+      partialMatchedOffsets.push(i);
     } else if (res === 'diff') {
       diffs.push({
-        colIndex: i,
-        colLetter: COL_LETTERS[i],
+        offsetIndex: i,
+        col1Letter: col1Letters[i],
+        col2Letter: col2Letters[i],
         headerName: headers[i],
-        sheetValue: sVal,
-        xlsxValue: xVal,
+        sheet1Value: String(sheet1Raw[i] ?? '').trim(),
+        source2Value: String(source2Raw[i] ?? '').trim(),
       });
     }
   }
-  return { diffs, partialMatchedCols };
+  return { diffs, partialMatchedOffsets };
 }
 
-function makeXlsxRowId(row: XlsxRowData): string {
-  return `${row.fileId}::${row.xlsxSheetName}::${row.rowNumber}`;
+function makeRowId(row: ComparisonRowData): string {
+  return `${row.sourceId}::${row.sheetTabName}::${row.rowNumber}`;
 }
 
-export function runCrossCheckAP(
-  sheet: MasterSheetData,
-  driveScan: DriveScanResult,
+function yieldToMain(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+export async function runCrossCheck(
+  sheet1: MasterSheetData,
+  secondSource:
+    | { type: 'gsheet'; sheet2: MasterSheetData }
+    | { type: 'drive_xlsx'; driveScan: DriveScanResult },
   config: CrossCheckConfig
-): CrossCheckResult {
-  const headers = getSheetHeadersAP(sheet.rawRows, config.headerRowIndex);
+): Promise<CrossCheckResult> {
+  const start1 = Math.max(0, config.startColIndex);
+  const end1 = Math.max(start1, config.endColIndex);
+  const colCount = end1 - start1 + 1;
+  const start2 = Math.max(0, config.secondStartColIndex);
+
+  const col1Letters: string[] = [];
+  const col2Letters: string[] = [];
+  for (let i = 0; i < colCount; i++) {
+    col1Letters.push(indexToColLetter(start1 + i));
+    col2Letters.push(indexToColLetter(start2 + i));
+  }
+
+  const range1Label =
+    colCount === 1
+      ? col1Letters[0]
+      : `${col1Letters[0]}–${col1Letters[colCount - 1]}`;
+  const range2Label =
+    colCount === 1
+      ? col2Letters[0]
+      : `${col2Letters[0]}–${col2Letters[colCount - 1]}`;
+
+  const headers = getSheetHeadersRange(
+    sheet1.rawRows,
+    config.headerRowIndex,
+    start1,
+    end1
+  );
+
+  const keyOffset =
+    config.keyOffsetInRange >= 0 && config.keyOffsetInRange < colCount
+      ? config.keyOffsetInRange
+      : -1;
+
   const keyHeader =
-    config.keyColumnIndex === -1
-      ? 'Keseluruhan Baris (A–P)'
-      : `${headers[config.keyColumnIndex]} (${COL_LETTERS[config.keyColumnIndex]})`;
+    keyOffset === -1
+      ? `Semua Kolum (${range1Label})`
+      : `${headers[keyOffset]} (${col1Letters[keyOffset]})`;
 
   const ignoreCW = config.ignoreCaseAndWhitespace;
   const allowPartial = config.allowPartialMatch;
+  const matchLast4 = config.matchLast4Digits;
 
-  // 1. Collect Master Sheet data rows (Columns A..P)
-  const masterDataRows: Array<{ rowNumber: number; cols: string[] }> = [];
-  for (let i = config.headerRowIndex + 1; i < sheet.rawRows.length; i++) {
-    const cols = sheet.rawRows[i] ?? [];
-    const hasAnyValue = cols.some((c) => String(c ?? '').trim() !== '');
-    if (!hasAnyValue) continue;
+  // 1. Collect Sheet 1 data rows sliced to [start1..end1]
+  const masterDataRows: Array<{
+    rowNumber: number;
+    slicedCols: string[];
+    normCols: string[];
+  }> = [];
+
+  for (let i = config.headerRowIndex + 1; i < sheet1.rawRows.length; i++) {
+    const rawRow = sheet1.rawRows[i] ?? [];
+    const slicedCols = sliceCols(rawRow, start1, colCount);
+    if (!slicedCols.some((c) => c !== '')) continue;
+
+    const normCols = slicedCols.map((c) => normalizeCell(c, ignoreCW));
     masterDataRows.push({
       rowNumber: i + 1,
-      cols,
+      slicedCols,
+      normCols,
     });
   }
 
-  // 2. Collect XLSX data rows across all scanned files
-  const allXlsxDataRows: XlsxRowData[] = [];
-  const xlsxByKey = new Map<string, XlsxRowData[]>();
+  // 2. Gather Source 2 rows (either Google Sheet 2 OR Drive .xlsx files)
+  const source2RawList: ComparisonRowData[] =
+    secondSource.type === 'gsheet'
+      ? masterSheetToComparisonRows(secondSource.sheet2)
+      : secondSource.driveScan.xlsxFiles.flatMap((f) => f.rows);
 
-  for (const file of driveScan.xlsxFiles) {
-    for (const row of file.rows) {
-      if (config.xlsxHasHeaderRow && row.rowNumber <= config.headerRowIndex + 1) {
-        continue;
+  const allSource2Rows: Array<{
+    row: ComparisonRowData;
+    slicedCols: string[];
+    normCols: string[];
+  }> = [];
+
+  const source2ByKey = new Map<string, number[]>();
+  const source2ByZeroStrippedKey = new Map<string, number[]>();
+  const source2ByLast4Key = new Map<string, number[]>();
+  const tokenToRowIndices = new Map<string, number[]>();
+  const longestTokenToRowIndices = new Map<string, number[]>();
+  const anchorOffsetForFullRow = 0;
+
+  for (const row of source2RawList) {
+    if (
+      config.secondSourceHasHeaderRow &&
+      row.rowNumber <= config.secondHeaderRowIndex + 1
+    ) {
+      continue;
+    }
+
+    const slicedCols = sliceCols(row.allCols, start2, colCount);
+    if (!slicedCols.some((c) => c !== '')) continue;
+
+    const normCols = slicedCols.map((c) => normalizeCell(c, ignoreCW));
+    const idx = allSource2Rows.length;
+    allSource2Rows.push({ row, slicedCols, normCols });
+
+    const lookupKey =
+      keyOffset === -1 ? normCols.join('\u0001') : normCols[keyOffset];
+
+    if (lookupKey) {
+      const list = source2ByKey.get(lookupKey);
+      if (list) list.push(idx);
+      else source2ByKey.set(lookupKey, [idx]);
+
+      if (matchLast4 && keyOffset >= 0) {
+        const zKey = stripNumericLeadingZeros(lookupKey);
+        if (zKey) {
+          const zList = source2ByZeroStrippedKey.get(zKey);
+          if (zList) zList.push(idx);
+          else source2ByZeroStrippedKey.set(zKey, [idx]);
+        }
+        const last4 = getTrailing4Digits(lookupKey);
+        if (last4) {
+          const l4List = source2ByLast4Key.get(last4);
+          if (l4List) l4List.push(idx);
+          else source2ByLast4Key.set(last4, [idx]);
+        }
       }
-      allXlsxDataRows.push(row);
+    }
 
-      const lookupKey =
-        config.keyColumnIndex === -1
-          ? getRowSignatureAP(row.cols, ignoreCW)
-          : normalizeCell(row.cols[config.keyColumnIndex] ?? '', ignoreCW);
+    if (allowPartial) {
+      const colToIndex =
+        keyOffset === -1
+          ? normCols[anchorOffsetForFullRow]
+          : normCols[keyOffset];
 
-      if (lookupKey) {
-        const list = xlsxByKey.get(lookupKey) ?? [];
-        list.push(row);
-        xlsxByKey.set(lookupKey, list);
+      if (colToIndex) {
+        const tokens = tokenizeNormalized(colToIndex);
+        const uniqueTokens = new Set(tokens);
+        for (const tok of uniqueTokens) {
+          const bucket = tokenToRowIndices.get(tok);
+          if (bucket) bucket.push(idx);
+          else tokenToRowIndices.set(tok, [idx]);
+        }
+        const longest = getLongestToken(tokens);
+        if (longest) {
+          const lBucket = longestTokenToRowIndices.get(longest);
+          if (lBucket) lBucket.push(idx);
+          else longestTokenToRowIndices.set(longest, [idx]);
+        }
       }
     }
   }
 
-  // Track which XLSX rows were matched (and whether exact or diff)
-  const xlsxRowOutcome = new Map<string, 'MATCHED' | 'DIFF'>();
+  // 3. Cross-check Sheet 1 rows against Source 2 rows
+  const source2RowOutcome = new Map<string, 'MATCHED' | 'DIFF'>();
   const masterRows: MasterAuditRow[] = [];
 
-  for (const mRow of masterDataRows) {
+  for (let mIdx = 0; mIdx < masterDataRows.length; mIdx++) {
+    if (mIdx > 0 && mIdx % 400 === 0) {
+      await yieldToMain();
+    }
+
+    const mRow = masterDataRows[mIdx];
     const keyValue =
-      config.keyColumnIndex === -1
-        ? mRow.cols.find((c) => c !== '') ?? `Baris ${mRow.rowNumber}`
-        : String(mRow.cols[config.keyColumnIndex] ?? '').trim();
+      keyOffset === -1
+        ? mRow.slicedCols.find((c) => c !== '') ?? `Baris ${mRow.rowNumber}`
+        : mRow.slicedCols[keyOffset] || '';
 
     const lookupKey =
-      config.keyColumnIndex === -1
-        ? getRowSignatureAP(mRow.cols, ignoreCW)
-        : normalizeCell(keyValue, ignoreCW);
+      keyOffset === -1 ? mRow.normCols.join('\u0001') : mRow.normCols[keyOffset];
 
-    let candidateXlsxRows = lookupKey ? xlsxByKey.get(lookupKey) ?? [] : [];
+    let candidateIndices = lookupKey ? source2ByKey.get(lookupKey) ?? [] : [];
 
-    // Fallback to safe word-boundary partial match on key column if enabled
+    // Fast O(1) leading-zero & last-4-digit lookup fallback
     if (
-      candidateXlsxRows.length === 0 &&
-      allowPartial &&
-      config.keyColumnIndex >= 0 &&
+      candidateIndices.length === 0 &&
+      matchLast4 &&
+      keyOffset >= 0 &&
       lookupKey
     ) {
-      candidateXlsxRows = allXlsxDataRows.filter(
-        (xRow) =>
-          compareCellValues(
-            keyValue,
-            xRow.cols[config.keyColumnIndex] ?? '',
-            ignoreCW,
-            true
-          ) !== 'diff'
-      );
+      const zKey = stripNumericLeadingZeros(lookupKey);
+      if (zKey) {
+        candidateIndices = source2ByZeroStrippedKey.get(zKey) ?? [];
+      }
+      if (candidateIndices.length === 0) {
+        const last4 = getTrailing4Digits(lookupKey);
+        if (last4) {
+          candidateIndices = source2ByLast4Key.get(last4) ?? [];
+        }
+      }
     }
 
-    // Fallback to row-wide partial match when matching full row A..P
+    // Fast O(1) inverted-index partial match fallback on key column
     if (
-      candidateXlsxRows.length === 0 &&
+      candidateIndices.length === 0 &&
       allowPartial &&
-      config.keyColumnIndex === -1
+      keyOffset >= 0 &&
+      lookupKey
     ) {
-      candidateXlsxRows = allXlsxDataRows.filter((xRow) => {
-        const { diffs } = computeColumnDiffs(
-          mRow.cols,
-          xRow.cols,
-          headers,
-          ignoreCW,
-          true
-        );
-        return diffs.length === 0;
-      });
+      const mTokens = tokenizeNormalized(lookupKey);
+      const mLongest = getLongestToken(mTokens);
+      const candidateSet = new Set<number>();
+
+      if (mLongest) {
+        for (const rowIdx of tokenToRowIndices.get(mLongest) ?? []) {
+          candidateSet.add(rowIdx);
+        }
+      }
+      for (const tok of mTokens) {
+        for (const rowIdx of longestTokenToRowIndices.get(tok) ?? []) {
+          candidateSet.add(rowIdx);
+        }
+      }
+
+      const matchedIdx: number[] = [];
+      for (const rowIdx of candidateSet) {
+        const s2Norm = allSource2Rows[rowIdx].normCols[keyOffset];
+        if (
+          compareNormalizedValues(lookupKey, s2Norm, true, matchLast4, true) !==
+          'diff'
+        ) {
+          matchedIdx.push(rowIdx);
+        }
+      }
+      candidateIndices = matchedIdx;
     }
 
-    if (candidateXlsxRows.length === 0) {
+    // Fast O(1) inverted-index partial match fallback for full range
+    if (
+      candidateIndices.length === 0 &&
+      (allowPartial || matchLast4) &&
+      keyOffset === -1
+    ) {
+      const anchorNorm = mRow.normCols[anchorOffsetForFullRow];
+      const candidateSet = new Set<number>();
+
+      if (anchorNorm) {
+        const mTokens = tokenizeNormalized(anchorNorm);
+        const mLongest = getLongestToken(mTokens);
+        if (mLongest) {
+          for (const rowIdx of tokenToRowIndices.get(mLongest) ?? []) {
+            candidateSet.add(rowIdx);
+          }
+        }
+        for (const tok of mTokens) {
+          for (const rowIdx of longestTokenToRowIndices.get(tok) ?? []) {
+            candidateSet.add(rowIdx);
+          }
+        }
+      }
+
+      const matchedIdx: number[] = [];
+      for (const rowIdx of candidateSet) {
+        const s2Entry = allSource2Rows[rowIdx];
+        const { diffs } = computeColumnDiffsFromNorm(
+          mRow.slicedCols,
+          mRow.normCols,
+          s2Entry.slicedCols,
+          s2Entry.normCols,
+          headers,
+          col1Letters,
+          col2Letters,
+          allowPartial,
+          matchLast4,
+          -1
+        );
+        if (diffs.length === 0) {
+          matchedIdx.push(rowIdx);
+        }
+      }
+      candidateIndices = matchedIdx;
+    }
+
+    if (candidateIndices.length === 0) {
       masterRows.push({
         rowNumber: mRow.rowNumber,
         keyValue: keyValue || '(Kosong)',
-        cols: mRow.cols,
+        slicedCols: mRow.slicedCols,
         status: 'MISSING',
         matches: [],
       });
       continue;
     }
 
-    const matches: XlsxRowMatch[] = candidateXlsxRows.map((xRow) => {
-      const { diffs, partialMatchedCols } = computeColumnDiffs(
-        mRow.cols,
-        xRow.cols,
+    const matches: Source2RowMatch[] = candidateIndices.map((rowIdx) => {
+      const s2Entry = allSource2Rows[rowIdx];
+      const { diffs, partialMatchedOffsets } = computeColumnDiffsFromNorm(
+        mRow.slicedCols,
+        mRow.normCols,
+        s2Entry.slicedCols,
+        s2Entry.normCols,
         headers,
-        ignoreCW,
-        allowPartial
+        col1Letters,
+        col2Letters,
+        allowPartial,
+        matchLast4,
+        keyOffset
       );
       return {
-        xlsxRow: xRow,
+        source2Row: s2Entry.row,
+        slicedCols: s2Entry.slicedCols,
         diffs,
-        partialMatchedCols,
+        partialMatchedOffsets,
         isExactAllCols: diffs.length === 0,
       };
     });
 
-    // Sort so fewest diffs (and fewest partial matches) appear first
     matches.sort(
       (a, b) =>
         a.diffs.length - b.diffs.length ||
-        a.partialMatchedCols.length - b.partialMatchedCols.length
+        a.partialMatchedOffsets.length - b.partialMatchedOffsets.length
     );
     const bestMatch = matches[0];
     const isMatched = bestMatch.isExactAllCols;
 
     for (const match of matches) {
-      const id = makeXlsxRowId(match.xlsxRow);
-      const prev = xlsxRowOutcome.get(id);
+      const id = makeRowId(match.source2Row);
+      const prev = source2RowOutcome.get(id);
       if (match.isExactAllCols) {
-        xlsxRowOutcome.set(id, 'MATCHED');
+        source2RowOutcome.set(id, 'MATCHED');
       } else if (prev !== 'MATCHED') {
-        xlsxRowOutcome.set(id, 'DIFF');
+        source2RowOutcome.set(id, 'DIFF');
       }
     }
 
     masterRows.push({
       rowNumber: mRow.rowNumber,
       keyValue: keyValue || '(Kosong)',
-      cols: mRow.cols,
+      slicedCols: mRow.slicedCols,
       status: isMatched ? 'MATCHED' : 'DIFF',
       matches,
       bestMatch,
     });
   }
 
-  // 3. Identify extra rows inside XLSX files that did not match any Google Sheet row
-  const extraXlsxRows: XlsxRowData[] = allXlsxDataRows.filter(
-    (xRow) => !xlsxRowOutcome.has(makeXlsxRowId(xRow))
-  );
+  // 4. Identify extra rows in Source 2 that did not match any Sheet 1 row
+  const extraSource2Rows: ExtraSource2Row[] = allSource2Rows
+    .filter((entry) => !source2RowOutcome.has(makeRowId(entry.row)))
+    .map((entry) => ({
+      row: entry.row,
+      slicedCols: entry.slicedCols,
+    }));
 
-  // 4. Per-file breakdown stats
-  const fileStats: XlsxFileStat[] = driveScan.xlsxFiles.map((file) => {
-    const dataRows = file.rows.filter(
-      (r) => !(config.xlsxHasHeaderRow && r.rowNumber <= config.headerRowIndex + 1)
-    );
+  // 5. Breakdown stats by source (Sheet 2 or individual .xlsx files)
+  let sourceStats: SourceBreakdownStat[] = [];
+  if (secondSource.type === 'gsheet') {
+    const s2 = secondSource.sheet2;
     let matchedRows = 0;
     let diffRows = 0;
     let extraRows = 0;
-
-    for (const r of dataRows) {
-      const outcome = xlsxRowOutcome.get(makeXlsxRowId(r));
+    for (const entry of allSource2Rows) {
+      const outcome = source2RowOutcome.get(makeRowId(entry.row));
       if (outcome === 'MATCHED') matchedRows++;
       else if (outcome === 'DIFF') diffRows++;
       else extraRows++;
     }
-
-    return {
-      fileId: file.id,
-      fileName: file.name,
-      folderPath: file.folderPath,
-      webViewLink: file.webViewLink,
-      sheetNames: file.sheetNames,
-      totalDataRows: dataRows.length,
-      matchedRows,
-      diffRows,
-      extraRows,
-      parseError: file.parseError,
-    };
-  });
+    sourceStats = [
+      {
+        sourceId: s2.spreadsheetId,
+        sourceName: s2.title,
+        sourceLocation: `Tab: ${s2.selectedTab}`,
+        webViewLink: s2.url,
+        sheetNames: [s2.selectedTab],
+        totalDataRows: allSource2Rows.length,
+        matchedRows,
+        diffRows,
+        extraRows,
+      },
+    ];
+  } else {
+    sourceStats = secondSource.driveScan.xlsxFiles.map((file) => {
+      const dataRows = allSource2Rows.filter((e) => e.row.sourceId === file.id);
+      let matchedRows = 0;
+      let diffRows = 0;
+      let extraRows = 0;
+      for (const entry of dataRows) {
+        const outcome = source2RowOutcome.get(makeRowId(entry.row));
+        if (outcome === 'MATCHED') matchedRows++;
+        else if (outcome === 'DIFF') diffRows++;
+        else extraRows++;
+      }
+      return {
+        sourceId: file.id,
+        sourceName: file.name,
+        sourceLocation: file.folderPath,
+        webViewLink: file.webViewLink,
+        sheetNames: file.sheetNames,
+        totalDataRows: dataRows.length,
+        matchedRows,
+        diffRows,
+        extraRows,
+        parseError: file.parseError,
+      };
+    });
+  }
 
   const matchedCount = masterRows.filter((r) => r.status === 'MATCHED').length;
   const diffCount = masterRows.filter((r) => r.status === 'DIFF').length;
@@ -321,25 +608,37 @@ export function runCrossCheckAP(
 
   return {
     summary: {
+      secondSourceType: secondSource.type,
+      range1Label,
+      range2Label,
+      colCount,
       totalMasterRows,
       matchedCount,
       diffCount,
       missingCount,
-      extraInXlsxCount: extraXlsxRows.length,
-      totalXlsxFiles: driveScan.xlsxFiles.length,
-      totalXlsxRows: allXlsxDataRows.length,
-      totalFoldersScanned: driveScan.totalFoldersScanned,
+      extraInSource2Count: extraSource2Rows.length,
+      totalSource2Files:
+        secondSource.type === 'gsheet'
+          ? 1
+          : secondSource.driveScan.xlsxFiles.length,
+      totalSource2Rows: allSource2Rows.length,
+      totalFoldersScanned:
+        secondSource.type === 'gsheet'
+          ? 0
+          : secondSource.driveScan.totalFoldersScanned,
       matchRatePercent:
         totalMasterRows > 0
           ? Math.round((matchedCount / totalMasterRows) * 1000) / 10
           : 0,
       executedAt: new Date().toISOString(),
     },
+    col1Letters,
+    col2Letters,
     headers,
     keyHeader,
     masterRows,
-    extraXlsxRows,
-    fileStats,
+    extraSource2Rows,
+    sourceStats,
   };
 }
 
@@ -359,22 +658,20 @@ export function exportAuditToCsv(
 
   if (mode === 'extra') {
     const headerRow = [
-      'Fail XLSX',
-      'Laluan Folder',
-      'Tab XLSX',
-      'Baris XLSX',
-      ...result.headers.map((h, i) => `${COL_LETTERS[i]}: ${h}`),
+      'Sumber 2',
+      'Lokasi / Tab',
+      'Baris Sumber 2',
+      ...result.headers.map((h, i) => `${result.col2Letters[i]}: ${h}`),
     ];
     lines.push(headerRow.map(escapeCsvCell).join(','));
 
-    for (const row of result.extraXlsxRows) {
+    for (const item of result.extraSource2Rows) {
       lines.push(
         [
-          row.fileName,
-          row.folderPath,
-          row.xlsxSheetName,
-          String(row.rowNumber),
-          ...row.cols,
+          item.row.sourceName,
+          `${item.row.sourceLocation} (${item.row.sheetTabName})`,
+          String(item.row.rowNumber),
+          ...item.slicedCols,
         ]
           .map(escapeCsvCell)
           .join(',')
@@ -388,30 +685,34 @@ export function exportAuditToCsv(
     });
 
     const headerRow = [
-      'Baris Sheet',
+      'Baris Sheet 1',
       'Status Semakan',
-      'Fail XLSX Padan',
-      'Laluan Folder Drive',
-      'Perbezaan Kolum (A-P)',
-      ...result.headers.map((h, i) => `${COL_LETTERS[i]}: ${h}`),
+      'Sumber 2 Padan',
+      'Lokasi / Tab Sumber 2',
+      'Baris Sumber 2',
+      `Perbezaan Kolum (${result.summary.range1Label})`,
+      ...result.headers.map((h, i) => `${result.col1Letters[i]}: ${h}`),
     ];
     lines.push(headerRow.map(escapeCsvCell).join(','));
 
     for (const row of rowsToExport) {
       const statusText =
         row.status === 'MATCHED'
-          ? 'Sama (A-P)'
+          ? `Sama (${result.summary.range1Label})`
           : row.status === 'DIFF'
           ? 'Data Berbeza'
-          : 'Tiada Dalam XLSX';
+          : 'Tiada Dalam Sumber 2';
 
-      const fileName = row.bestMatch?.xlsxRow.fileName ?? '';
-      const folderPath = row.bestMatch?.xlsxRow.folderPath ?? '';
+      const sourceName = row.bestMatch?.source2Row.sourceName ?? '';
+      const sourceLoc = row.bestMatch?.source2Row.sourceLocation ?? '';
+      const sourceRowNum = row.bestMatch
+        ? String(row.bestMatch.source2Row.rowNumber)
+        : '';
       const diffSummary = row.bestMatch
         ? row.bestMatch.diffs
             .map(
               (d) =>
-                `${d.colLetter} (${d.headerName}): Sheet="${d.sheetValue}" vs XLSX="${d.xlsxValue}"`
+                `${d.col1Letter} (${d.headerName}): Sheet1="${d.sheet1Value}" vs Sumber2="${d.source2Value}"`
             )
             .join(' | ')
         : '';
@@ -420,10 +721,11 @@ export function exportAuditToCsv(
         [
           String(row.rowNumber),
           statusText,
-          fileName,
-          folderPath,
+          sourceName,
+          sourceLoc,
+          sourceRowNum,
           diffSummary,
-          ...row.cols,
+          ...row.slicedCols,
         ]
           .map(escapeCsvCell)
           .join(',')
@@ -437,7 +739,7 @@ export function exportAuditToCsv(
   const link = document.createElement('a');
   const dateTag = new Date().toISOString().slice(0, 10);
   link.href = url;
-  link.download = `semak-silang-AP-${mode}-${dateTag}.csv`;
+  link.download = `semak-silang-${result.summary.range1Label}-${mode}-${dateTag}.csv`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

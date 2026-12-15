@@ -10,11 +10,7 @@ import {
   Search,
   XCircle,
 } from 'lucide-react';
-import {
-  COL_LETTERS,
-  CrossCheckResult,
-  MasterAuditRow,
-} from '../types/audit';
+import { CrossCheckResult, MasterAuditRow } from '../types/audit';
 import { exportAuditToCsv } from '../lib/crossCheck';
 
 type ResultTab =
@@ -23,20 +19,18 @@ type ResultTab =
   | 'missing'
   | 'matched'
   | 'extra'
-  | 'files';
+  | 'sources';
 
 interface AuditResultsViewProps {
   result: CrossCheckResult;
-  sheetTitle: string;
-  sheetTab: string;
-  rootFolderName: string;
+  sheet1Label: string;
+  source2Label: string;
 }
 
 export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
   result,
-  sheetTitle,
-  sheetTab,
-  rootFolderName,
+  sheet1Label,
+  source2Label,
 }) => {
   const [activeTab, setActiveTab] = useState<ResultTab>(() =>
     result.summary.diffCount > 0
@@ -46,11 +40,16 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
       : 'all'
   );
   const [searchQuery, setSearchQuery] = useState('');
-  const [fileFilter, setFileFilter] = useState<string>('ALL');
+  const [sourceFilter, setSourceFilter] = useState<string>('ALL');
   const [expandedRows, setExpandedRows] = useState<Record<number, boolean>>({});
   const [selectedMatchIdx, setSelectedMatchIdx] = useState<
     Record<number, number>
   >({});
+  const [page, setPage] = useState<number>(1);
+  const PAGE_SIZE = 100;
+
+  const isGsheet2 = result.summary.secondSourceType === 'gsheet';
+  const source2ShortName = isGsheet2 ? 'Sheet 2' : 'XLSX';
 
   const filteredMasterRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -59,44 +58,70 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
       if (activeTab === 'missing' && row.status !== 'MISSING') return false;
       if (activeTab === 'matched' && row.status !== 'MATCHED') return false;
 
-      if (fileFilter !== 'ALL') {
-        const hasFile = row.matches.some((m) => m.xlsxRow.fileId === fileFilter);
-        if (!hasFile) return false;
+      if (sourceFilter !== 'ALL') {
+        const hasSource = row.matches.some(
+          (m) => m.source2Row.sourceId === sourceFilter
+        );
+        if (!hasSource) return false;
       }
 
       if (!q) return true;
-      const inCols = row.cols.some((c) => c.toLowerCase().includes(q));
-      const inFile = row.matches.some(
+      const inCols = row.slicedCols.some((c) => c.toLowerCase().includes(q));
+      const inSource = row.matches.some(
         (m) =>
-          m.xlsxRow.fileName.toLowerCase().includes(q) ||
-          m.xlsxRow.folderPath.toLowerCase().includes(q)
+          m.source2Row.sourceName.toLowerCase().includes(q) ||
+          m.source2Row.sourceLocation.toLowerCase().includes(q)
       );
-      return inCols || inFile;
+      return inCols || inSource;
     });
-  }, [result.masterRows, activeTab, searchQuery, fileFilter]);
+  }, [result.masterRows, activeTab, searchQuery, sourceFilter]);
 
   const filteredExtraRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return result.extraXlsxRows.filter((row) => {
-      if (fileFilter !== 'ALL' && row.fileId !== fileFilter) return false;
+    return result.extraSource2Rows.filter((item) => {
+      if (sourceFilter !== 'ALL' && item.row.sourceId !== sourceFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
-        row.fileName.toLowerCase().includes(q) ||
-        row.folderPath.toLowerCase().includes(q) ||
-        row.cols.some((c) => c.toLowerCase().includes(q))
+        item.row.sourceName.toLowerCase().includes(q) ||
+        item.row.sourceLocation.toLowerCase().includes(q) ||
+        item.slicedCols.some((c) => c.toLowerCase().includes(q))
       );
     });
-  }, [result.extraXlsxRows, searchQuery, fileFilter]);
+  }, [result.extraSource2Rows, searchQuery, sourceFilter]);
 
-  const filteredFiles = useMemo(() => {
+  const filteredSources = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return result.fileStats;
-    return result.fileStats.filter(
-      (f) =>
-        f.fileName.toLowerCase().includes(q) ||
-        f.folderPath.toLowerCase().includes(q)
+    if (!q) return result.sourceStats;
+    return result.sourceStats.filter(
+      (s) =>
+        s.sourceName.toLowerCase().includes(q) ||
+        s.sourceLocation.toLowerCase().includes(q)
     );
-  }, [result.fileStats, searchQuery]);
+  }, [result.sourceStats, searchQuery]);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [activeTab, searchQuery, sourceFilter]);
+
+  const totalMasterPages = Math.max(
+    1,
+    Math.ceil(filteredMasterRows.length / PAGE_SIZE)
+  );
+  const pagedMasterRows = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return filteredMasterRows.slice(start, start + PAGE_SIZE);
+  }, [filteredMasterRows, page]);
+
+  const totalExtraPages = Math.max(
+    1,
+    Math.ceil(filteredExtraRows.length / PAGE_SIZE)
+  );
+  const pagedExtraRows = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return filteredExtraRows.slice(start, start + PAGE_SIZE);
+  }, [filteredExtraRows, page]);
 
   const toggleRow = (rowNumber: number) => {
     setExpandedRows((prev) => ({
@@ -110,7 +135,7 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 whitespace-nowrap">
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-          Sama (A–P)
+          Sama ({result.summary.range1Label})
         </span>
       );
     }
@@ -126,29 +151,36 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
     return (
       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 whitespace-nowrap">
         <XCircle className="w-3.5 h-3.5 shrink-0" />
-        Tiada Dalam XLSX
+        Tiada Dalam {source2ShortName}
       </span>
     );
   };
 
   const { summary } = result;
+  const rangeDisplay =
+    summary.range1Label === summary.range2Label
+      ? `Kolum ${summary.range1Label}`
+      : `Sheet 1: ${summary.range1Label} ↔ ${source2ShortName}: ${summary.range2Label}`;
+
+  const previewExtraColsCount = Math.min(4, result.headers.length);
 
   return (
-    <section aria-label="Keputusan Semak Silang A hingga P" className="space-y-6">
+    <section aria-label="Keputusan Semak Silang" className="space-y-6">
       {/* Context & Export Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
         <div>
           <h2 className="text-lg font-semibold text-slate-900">
-            Keputusan Semak Silang (Kolum A–P)
+            Keputusan Semak Silang ({rangeDisplay})
           </h2>
           <p className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-2">
-            <span>Sheet: {sheetTitle} ({sheetTab})</span>
+            <span>Sheet 1: {sheet1Label}</span>
             <span aria-hidden="true">·</span>
-            <span>Folder Drive: {rootFolderName}</span>
+            <span>
+              {isGsheet2 ? 'Sheet 2' : 'Folder Drive'}: {source2Label}
+            </span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">
-              {summary.totalXlsxFiles} fail .xlsx dalam{' '}
-              {summary.totalFoldersScanned} folder
+              {summary.colCount} kolum disemak
             </span>
           </p>
         </div>
@@ -189,21 +221,21 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
       <div className="grid grid-cols-2 lg:grid-cols-4 border border-slate-200 bg-white rounded-lg divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">
-            Baris Google Sheet (A–P)
+            Baris Sheet 1 ({summary.range1Label})
           </div>
           <div className="mt-2 flex items-baseline justify-between gap-2">
             <span className="text-2xl font-semibold text-slate-900 tabular-nums font-mono">
               {summary.totalMasterRows}
             </span>
             <span className="text-xs text-slate-500 tabular-nums">
-              {summary.totalXlsxRows} baris .xlsx
+              {summary.totalSource2Rows} baris {source2ShortName}
             </span>
           </div>
         </div>
 
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">
-            Sama Sepenuhnya (A–P)
+            Sama Sepenuhnya
           </div>
           <div className="mt-2 flex items-baseline justify-between gap-2">
             <span className="text-2xl font-semibold text-emerald-700 tabular-nums font-mono">
@@ -224,21 +256,21 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
               {summary.diffCount}
             </span>
             <span className="text-xs text-slate-500">
-              Ada sel A–P berbeza
+              Ada sel {summary.range1Label} berbeza
             </span>
           </div>
         </div>
 
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">
-            Tiada / Ekstra di XLSX
+            Tiada / Ekstra di {source2ShortName}
           </div>
           <div className="mt-2 flex items-baseline justify-between gap-2">
             <span className="text-2xl font-semibold text-red-700 tabular-nums font-mono">
               {summary.missingCount}
             </span>
             <span className="text-xs text-slate-500 tabular-nums">
-              {summary.extraInXlsxCount} ekstra di XLSX
+              {summary.extraInSource2Count} ekstra di {source2ShortName}
             </span>
           </div>
         </div>
@@ -278,7 +310,7 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Tiada Dalam XLSX ({summary.missingCount})
+            Tiada Dalam {source2ShortName} ({summary.missingCount})
           </button>
           <button
             type="button"
@@ -300,33 +332,35 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Ekstra Dalam XLSX ({summary.extraInXlsxCount})
+            Ekstra di {source2ShortName} ({summary.extraInSource2Count})
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('files')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'files'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Fail XLSX ({summary.totalXlsxFiles})
-          </button>
+          {!isGsheet2 && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('sources')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'sources'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Fail XLSX ({summary.totalSource2Files})
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {activeTab !== 'files' && result.fileStats.length > 1 && (
+          {activeTab !== 'sources' && result.sourceStats.length > 1 && (
             <select
-              value={fileFilter}
-              onChange={(e) => setFileFilter(e.target.value)}
-              aria-label="Tapis mengikut fail XLSX"
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value)}
+              aria-label="Tapis mengikut fail"
               className="px-3 py-2 text-xs bg-white border border-slate-200 rounded-md text-slate-700 max-w-[240px] focus:outline-none focus:ring-2 focus:ring-blue-600"
             >
               <option value="ALL">Semua Fail .xlsx</option>
-              {result.fileStats.map((f) => (
-                <option key={f.fileId} value={f.fileId}>
-                  {f.fileName}
+              {result.sourceStats.map((s) => (
+                <option key={s.sourceId} value={s.sourceId}>
+                  {s.sourceName}
                 </option>
               ))}
             </select>
@@ -338,7 +372,7 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Cari data A–P atau nama fail..."
+              placeholder={`Cari data ${summary.range1Label}...`}
               className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>
@@ -357,10 +391,16 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
                   <th className="py-2.5 px-4 w-16 tabular-nums">Baris</th>
                   <th className="py-2.5 px-4">{result.keyHeader}</th>
-                  <th className="py-2.5 px-4">Status (A–P)</th>
-                  <th className="py-2.5 px-4">Fail .xlsx &amp; Sub-folder</th>
+                  <th className="py-2.5 px-4">Status ({summary.range1Label})</th>
+                  <th className="py-2.5 px-4">
+                    {isGsheet2
+                      ? 'Padanan Google Sheet 2'
+                      : 'Fail .xlsx & Sub-folder'}
+                  </th>
                   <th className="py-2.5 px-4">Perincian Perbezaan</th>
-                  <th className="py-2.5 px-4 text-right w-28">Semak A–P</th>
+                  <th className="py-2.5 px-4 text-right w-32">
+                    Semak {summary.range1Label}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
@@ -374,7 +414,7 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filteredMasterRows.map((row) => {
+                  pagedMasterRows.map((row) => {
                     const isExpanded = Boolean(expandedRows[row.rowNumber]);
                     const activeIdx = selectedMatchIdx[row.rowNumber] ?? 0;
                     const activeMatch =
@@ -397,16 +437,16 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                             {activeMatch ? (
                               <div className="min-w-0">
                                 <div className="font-medium text-slate-900 truncate">
-                                  {activeMatch.xlsxRow.fileName} (Baris{' '}
-                                  {activeMatch.xlsxRow.rowNumber})
+                                  {activeMatch.source2Row.sourceName} (Baris{' '}
+                                  {activeMatch.source2Row.rowNumber})
                                 </div>
                                 <div className="text-slate-500 truncate mt-0.5">
-                                  {activeMatch.xlsxRow.folderPath}
+                                  {activeMatch.source2Row.sourceLocation}
                                 </div>
                               </div>
                             ) : (
                               <span className="text-slate-400">
-                                Tidak ditemui dalam mana-mana .xlsx
+                                Tidak ditemui dalam {source2ShortName}
                               </span>
                             )}
                           </td>
@@ -414,19 +454,20 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                             {row.status === 'MATCHED' ? (
                               <span className="text-slate-500">
                                 {activeMatch &&
-                                activeMatch.partialMatchedCols.length > 0
-                                  ? `Semua 16 kolum (A–P) sama (${activeMatch.partialMatchedCols.length} padanan separa)`
-                                  : 'Semua 16 kolum (A–P) sama'}
+                                activeMatch.partialMatchedOffsets.length > 0
+                                  ? `Semua ${summary.colCount} kolum sama (${activeMatch.partialMatchedOffsets.length} padanan separa)`
+                                  : `Semua ${summary.colCount} kolum (${summary.range1Label}) sama`}
                               </span>
                             ) : row.status === 'DIFF' && activeMatch ? (
                               <div className="text-amber-800 space-y-0.5">
                                 {activeMatch.diffs.slice(0, 2).map((d) => (
-                                  <div key={d.colIndex} className="truncate">
+                                  <div key={d.offsetIndex} className="truncate">
                                     <span className="font-semibold">
-                                      {d.colLetter} ({d.headerName}):
+                                      {d.col1Letter} ({d.headerName}):
                                     </span>{' '}
-                                    Sheet &ldquo;{d.sheetValue || '—'}&rdquo; ≠
-                                    XLSX &ldquo;{d.xlsxValue || '—'}&rdquo;
+                                    Sheet 1 &ldquo;{d.sheet1Value || '—'}&rdquo;
+                                    ≠ {source2ShortName} &ldquo;
+                                    {d.source2Value || '—'}&rdquo;
                                   </div>
                                 ))}
                                 {activeMatch.diffs.length > 2 && (
@@ -456,7 +497,7 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                                 </>
                               ) : (
                                 <>
-                                  Lihat A–P
+                                  Lihat {summary.range1Label}
                                   <ChevronRight className="w-3.5 h-3.5" />
                                 </>
                               )}
@@ -464,7 +505,7 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                           </td>
                         </tr>
 
-                        {/* Expanded Side-by-Side A..P Inspector */}
+                        {/* Expanded Side-by-Side Column Range Inspector */}
                         {isExpanded && (
                           <tr className="bg-slate-50/70">
                             <td
@@ -474,12 +515,12 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                               {row.matches.length > 1 && (
                                 <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
                                   <span className="font-medium text-slate-700">
-                                    Dijumpai dalam {row.matches.length} rekod
-                                    .xlsx:
+                                    Dijumpai dalam {row.matches.length} rekod{' '}
+                                    {source2ShortName}:
                                   </span>
                                   {row.matches.map((m, idx) => (
                                     <button
-                                      key={`${m.xlsxRow.fileId}-${m.xlsxRow.rowNumber}-${idx}`}
+                                      key={`${m.source2Row.sourceId}-${m.source2Row.rowNumber}-${idx}`}
                                       type="button"
                                       onClick={() =>
                                         setSelectedMatchIdx((prev) => ({
@@ -493,8 +534,8 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                                           : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
                                       }`}
                                     >
-                                      {m.xlsxRow.fileName} (Baris{' '}
-                                      {m.xlsxRow.rowNumber})
+                                      {m.source2Row.sourceName} (Baris{' '}
+                                      {m.source2Row.rowNumber})
                                     </button>
                                   ))}
                                 </div>
@@ -503,17 +544,20 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                               <div className="bg-white border border-slate-200 rounded-md overflow-hidden">
                                 <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                                   <span className="font-semibold text-slate-900">
-                                    Perbandingan Lengkap Kolum A hingga P —
-                                    Baris Sheet {row.rowNumber}
+                                    Perbandingan Kolum {summary.range1Label} —
+                                    Baris Sheet 1: {row.rowNumber}
+                                    {activeMatch
+                                      ? ` ↔ Baris ${source2ShortName}: ${activeMatch.source2Row.rowNumber}`
+                                      : ''}
                                   </span>
-                                  {activeMatch?.xlsxRow.webViewLink && (
+                                  {activeMatch?.source2Row.webViewLink && (
                                     <a
-                                      href={activeMatch.xlsxRow.webViewLink}
+                                      href={activeMatch.source2Row.webViewLink}
                                       target="_blank"
                                       rel="noopener noreferrer"
                                       className="text-blue-700 hover:underline font-medium inline-flex items-center gap-1"
                                     >
-                                      Buka {activeMatch.xlsxRow.fileName}
+                                      Buka {activeMatch.source2Row.sourceName}
                                       <ExternalLink className="w-3 h-3" />
                                     </a>
                                   )}
@@ -523,15 +567,17 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                                   <table className="w-full text-left border-collapse text-xs">
                                     <thead>
                                       <tr className="border-b border-slate-200 text-slate-500 bg-white">
-                                        <th className="py-2 px-3 w-14">Kolum</th>
+                                        <th className="py-2 px-3 w-20">Kolum</th>
                                         <th className="py-2 px-3 w-48">
                                           Tajuk Medan
                                         </th>
                                         <th className="py-2 px-3">
-                                          Google Sheet (Master)
+                                          Google Sheet 1
                                         </th>
                                         <th className="py-2 px-3">
-                                          Fail .xlsx (Drive)
+                                          {isGsheet2
+                                            ? 'Google Sheet 2'
+                                            : 'Fail .xlsx (Drive)'}
                                         </th>
                                         <th className="py-2 px-3 w-28">
                                           Status
@@ -539,27 +585,28 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                                       </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-100">
-                                      {COL_LETTERS.map((letter, colIdx) => {
-                                        const sheetVal =
-                                          row.cols[colIdx] ?? '';
-                                        const xlsxVal = activeMatch
-                                          ? activeMatch.xlsxRow.cols[colIdx] ??
-                                            ''
+                                      {result.col1Letters.map((letter1, idx) => {
+                                        const letter2 =
+                                          result.col2Letters[idx];
+                                        const sheet1Val =
+                                          row.slicedCols[idx] ?? '';
+                                        const source2Val = activeMatch
+                                          ? activeMatch.slicedCols[idx] ?? ''
                                           : '—';
                                         const isDiff = activeMatch
                                           ? activeMatch.diffs.some(
-                                              (d) => d.colIndex === colIdx
+                                              (d) => d.offsetIndex === idx
                                             )
                                           : false;
                                         const isPartial = activeMatch
-                                          ? activeMatch.partialMatchedCols.includes(
-                                              colIdx
+                                          ? activeMatch.partialMatchedOffsets.includes(
+                                              idx
                                             )
                                           : false;
 
                                         return (
                                           <tr
-                                            key={letter}
+                                            key={`${letter1}-${idx}`}
                                             className={
                                               isDiff
                                                 ? 'bg-red-50/60'
@@ -568,14 +615,16 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                                                 : 'bg-white'
                                             }
                                           >
-                                            <td className="py-1.5 px-3 font-mono font-semibold text-slate-700">
-                                              {letter}
+                                            <td className="py-1.5 px-3 font-mono font-semibold text-slate-700 whitespace-nowrap">
+                                              {letter1 === letter2
+                                                ? letter1
+                                                : `${letter1} → ${letter2}`}
                                             </td>
                                             <td className="py-1.5 px-3 text-slate-600">
-                                              {result.headers[colIdx]}
+                                              {result.headers[idx]}
                                             </td>
                                             <td className="py-1.5 px-3 font-mono text-slate-900">
-                                              {sheetVal || (
+                                              {sheet1Val || (
                                                 <span className="text-slate-400">
                                                   (kosong)
                                                 </span>
@@ -583,7 +632,7 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                                             </td>
                                             <td className="py-1.5 px-3 font-mono text-slate-900">
                                               {activeMatch ? (
-                                                xlsxVal || (
+                                                source2Val || (
                                                   <span className="text-slate-400">
                                                     (kosong)
                                                   </span>
@@ -630,21 +679,53 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
               </tbody>
             </table>
           </div>
+          {filteredMasterRows.length > PAGE_SIZE && (
+            <div className="px-4 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+              <span className="tabular-nums">
+                Menunjukkan {(page - 1) * PAGE_SIZE + 1}–
+                {Math.min(page * PAGE_SIZE, filteredMasterRows.length)} daripada{' '}
+                {filteredMasterRows.length} baris
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="px-3 py-1.5 bg-white border border-slate-200 rounded hover:bg-slate-100 disabled:opacity-40 font-medium"
+                >
+                  Sebelum
+                </button>
+                <span className="tabular-nums font-mono">
+                  {page} / {totalMasterPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={page >= totalMasterPages}
+                  onClick={() =>
+                    setPage((p) => Math.min(totalMasterPages, p + 1))
+                  }
+                  className="px-3 py-1.5 bg-white border border-slate-200 rounded hover:bg-slate-100 disabled:opacity-40 font-medium"
+                >
+                  Seterusnya
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Extra Rows Found in XLSX But Not in Google Sheet */}
+      {/* Extra Rows Found in Source 2 But Not in Sheet 1 */}
       {activeTab === 'extra' && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-slate-600">
-              Baris di bawah wujud di dalam fail .xlsx dalam folder Drive,
-              tetapi tiada dalam Master Google Sheet.
+              Baris di bawah wujud di dalam {source2ShortName} tetapi tiada dalam
+              Google Sheet 1.
             </p>
             <button
               type="button"
               onClick={() => exportAuditToCsv(result, 'extra')}
-              disabled={result.extraXlsxRows.length === 0}
+              disabled={result.extraSource2Rows.length === 0}
               className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
@@ -657,12 +738,17 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
-                    <th className="py-2.5 px-4">Fail .xlsx &amp; Lokasi</th>
-                    <th className="py-2.5 px-4 tabular-nums">Baris XLSX</th>
-                    <th className="py-2.5 px-4">Kolum A</th>
-                    <th className="py-2.5 px-4">Kolum B</th>
-                    <th className="py-2.5 px-4">Kolum C</th>
-                    <th className="py-2.5 px-4">Kolum D</th>
+                    <th className="py-2.5 px-4">
+                      {isGsheet2 ? 'Sheet 2 & Tab' : 'Fail .xlsx & Lokasi'}
+                    </th>
+                    <th className="py-2.5 px-4 tabular-nums">Baris</th>
+                    {Array.from({ length: previewExtraColsCount }).map(
+                      (_, idx) => (
+                        <th key={idx} className="py-2.5 px-4">
+                          {result.col2Letters[idx]}: {result.headers[idx]}
+                        </th>
+                      )
+                    )}
                     <th className="py-2.5 px-4 text-right">Pautan</th>
                   </tr>
                 </thead>
@@ -670,46 +756,45 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                   {filteredExtraRows.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={7}
+                        colSpan={3 + previewExtraColsCount}
                         className="py-12 px-6 text-center text-sm text-slate-500"
                       >
-                        Tiada baris ekstra ditemui. Semua data dalam fail .xlsx
-                        sepadan dengan Google Sheet.
+                        Tiada baris ekstra ditemui. Semua data dalam{' '}
+                        {source2ShortName} sepadan dengan Google Sheet 1.
                       </td>
                     </tr>
                   ) : (
-                    filteredExtraRows.map((xRow, idx) => (
+                    pagedExtraRows.map((item, idx) => (
                       <tr
-                        key={`${xRow.fileId}-${xRow.rowNumber}-${idx}`}
+                        key={`${item.row.sourceId}-${item.row.rowNumber}-${idx}`}
                         className="hover:bg-slate-50 transition-colors"
                       >
                         <td className="py-2.5 px-4 max-w-[260px]">
                           <div className="font-medium text-slate-900 truncate">
-                            {xRow.fileName}
+                            {item.row.sourceName}
                           </div>
                           <div className="text-slate-500 truncate mt-0.5">
-                            {xRow.folderPath} · {xRow.xlsxSheetName}
+                            {item.row.sourceLocation}
+                            {!isGsheet2 ? ` · ${item.row.sheetTabName}` : ''}
                           </div>
                         </td>
                         <td className="py-2.5 px-4 font-mono text-slate-600 tabular-nums">
-                          {xRow.rowNumber}
+                          {item.row.rowNumber}
                         </td>
-                        <td className="py-2.5 px-4 text-slate-900 max-w-[160px] truncate">
-                          {xRow.cols[0] || '—'}
-                        </td>
-                        <td className="py-2.5 px-4 text-slate-700 max-w-[160px] truncate">
-                          {xRow.cols[1] || '—'}
-                        </td>
-                        <td className="py-2.5 px-4 text-slate-700 max-w-[160px] truncate">
-                          {xRow.cols[2] || '—'}
-                        </td>
-                        <td className="py-2.5 px-4 text-slate-700 max-w-[160px] truncate">
-                          {xRow.cols[3] || '—'}
-                        </td>
+                        {Array.from({ length: previewExtraColsCount }).map(
+                          (_, cIdx) => (
+                            <td
+                              key={cIdx}
+                              className="py-2.5 px-4 text-slate-800 max-w-[160px] truncate"
+                            >
+                              {item.slicedCols[cIdx] || '—'}
+                            </td>
+                          )
+                        )}
                         <td className="py-2.5 px-4 text-right">
-                          {xRow.webViewLink ? (
+                          {item.row.webViewLink ? (
                             <a
-                              href={xRow.webViewLink}
+                              href={item.row.webViewLink}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="text-blue-700 hover:underline inline-flex items-center gap-1 whitespace-nowrap"
@@ -727,12 +812,44 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                 </tbody>
               </table>
             </div>
+            {filteredExtraRows.length > PAGE_SIZE && (
+              <div className="px-4 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+                <span className="tabular-nums">
+                  Menunjukkan {(page - 1) * PAGE_SIZE + 1}–
+                  {Math.min(page * PAGE_SIZE, filteredExtraRows.length)}{' '}
+                  daripada {filteredExtraRows.length} baris
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="px-3 py-1.5 bg-white border border-slate-200 rounded hover:bg-slate-100 disabled:opacity-40 font-medium"
+                  >
+                    Sebelum
+                  </button>
+                  <span className="tabular-nums font-mono">
+                    {page} / {totalExtraPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={page >= totalExtraPages}
+                    onClick={() =>
+                      setPage((p) => Math.min(totalExtraPages, p + 1))
+                    }
+                    className="px-3 py-1.5 bg-white border border-slate-200 rounded hover:bg-slate-100 disabled:opacity-40 font-medium"
+                  >
+                    Seterusnya
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {/* Scanned XLSX Files List */}
-      {activeTab === 'files' && (
+      {activeTab === 'sources' && !isGsheet2 && (
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
@@ -754,7 +871,7 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
-                {filteredFiles.length === 0 ? (
+                {filteredSources.length === 0 ? (
                   <tr>
                     <td
                       colSpan={7}
@@ -764,58 +881,58 @@ export const AuditResultsView: React.FC<AuditResultsViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filteredFiles.map((f) => (
+                  filteredSources.map((s) => (
                     <tr
-                      key={f.fileId}
+                      key={s.sourceId}
                       className="hover:bg-slate-50 transition-colors"
                     >
                       <td className="py-2.5 px-4">
                         <div className="flex items-center gap-2 font-medium text-slate-900">
                           <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" />
                           <span className="truncate max-w-[240px]">
-                            {f.fileName}
+                            {s.sourceName}
                           </span>
                         </div>
-                        {f.parseError && (
+                        {s.parseError && (
                           <div className="text-red-600 mt-0.5">
-                            Ralat: {f.parseError}
+                            Ralat: {s.parseError}
                           </div>
                         )}
                       </td>
                       <td className="py-2.5 px-4 text-slate-600 max-w-[300px] truncate">
-                        {f.folderPath}
+                        {s.sourceLocation}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
-                        {f.totalDataRows}
+                        {s.totalDataRows}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
-                        {f.matchedRows}
+                        {s.matchedRows}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-amber-700 font-medium">
-                        {f.diffRows}
+                        {s.diffRows}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
-                        {f.extraRows}
+                        {s.extraRows}
                       </td>
                       <td className="py-2.5 px-4 text-right">
                         <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
                             onClick={() => {
-                              setFileFilter(f.fileId);
+                              setSourceFilter(s.sourceId);
                               setActiveTab('all');
                             }}
                             className="px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 rounded bg-white hover:bg-slate-50 whitespace-nowrap"
                           >
                             Tapis
                           </button>
-                          {f.webViewLink && (
+                          {s.webViewLink && (
                             <a
-                              href={f.webViewLink}
+                              href={s.webViewLink}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="p-1 text-slate-500 hover:text-blue-700"
-                              aria-label={`Buka fail ${f.fileName}`}
+                              aria-label={`Buka fail ${s.sourceName}`}
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
                             </a>
